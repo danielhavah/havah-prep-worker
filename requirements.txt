@@ -1,0 +1,20 @@
+# HAVAH scene-prep worker — generic deps only. NO proprietary HAVAH code here.
+runpod
+boto3                      # pulls the pipeline + raws from the volume's S3 API (no mount!)
+
+# the prep pipeline's own stack
+numpy<2.3
+opencv-python-headless
+Pillow
+rawpy                      # RAW decode
+exifread                   # EXIF for the FiLM conditioning block
+lensfunpy                  # lens_correct path in save_dataset_scene
+tifffile                   # 16-bit TIF writes
+scipy
+
+# backend.py is imported for save_dataset_scene / cam16_aligned_bracket / build_exif_cond_block
+# and drags these in at import time even though prep never serves HTTP or runs a model.
+fastapi
+python-multipart
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch                      # CPU wheel — backend.py imports it at module scope
