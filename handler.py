@@ -47,6 +47,7 @@ import time
 import json
 import shutil
 import traceback
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 import runpod
@@ -172,7 +173,7 @@ def _do_scene(spec):
         for r in raws:                       # portal already ordered these darkest→brightest
             path = os.path.join(raw_dir, os.path.basename(r["key"]))
             fid = os.path.splitext(os.path.basename(r["key"]))[0]
-            ex_ = read_exif(path)
+            ex_ = read_exif(Path(path))          # read_exif inspects .suffix — must be a Path
             backend.FILES[fid] = {
                 "id": fid, "name": r.get("name") or os.path.basename(path), "path": path,
                 "exif": ex_, "ev": compute_ev100(ex_.get("iso"), ex_.get("fnumber"),
@@ -182,7 +183,8 @@ def _do_scene(spec):
 
         t = time.time()
         scene_root = os.path.join(work, "prepped")
-        prep_scene.prep_one(0, ordered, scene_root,
+        # prep_one does `scenes_root / "train" / ...` — pass a Path, exactly as the portal does.
+        prep_scene.prep_one(0, ordered, Path(scene_root),
                             match_softening=int(spec.get("match_softening", 1)),
                             tone_xfer=int(spec.get("tone_xfer", 0)),
                             tone_xfer_sat=float(spec.get("tone_xfer_sat", 0.85)),
