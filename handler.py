@@ -21,15 +21,23 @@ TWO RULES THAT ARE NOT NEGOTIABLE
      tone, exiftool conditioning). This file must never reimplement any of it — it only moves
      bytes around and calls prep_scene.prep_one.
 
+MANY SCENES PER JOB. A worker here is a whole 32-vCPU machine; prepping one scene per job would
+use ~2 of those cores and idle 30. So a job carries a LIST of scenes and preps them across a
+process pool sized to the container. With a 2-worker quota that is ~24 scenes in flight (64 cores)
+versus 16 on the portal pod — batching matters more than the worker count.
+
 Job input (all paths RELATIVE to the volume root):
     {
-      "scene":       "scene_00000",                       # name for the produced scene dir
-      "raws":        [{"key": "projects/<cid>/<pid>/raws/<hash>.nef",
-                       "name": "DSC_1234.NEF"}, ...],     # ORDERED darkest→brightest by the portal
-      "out_prefix":  "projects/<cid>/<pid>/brackets/<stem>",
+      "scenes": [                                        # one or many; single-scene form also works
+        {"scene": "scene_00000",
+         "raws":  [{"key": "projects/<cid>/<pid>/raws/<hash>.nef",
+                    "name": "DSC_1234.NEF"}, ...],       # ORDERED darkest→brightest by the portal
+         "out_prefix": "projects/<cid>/<pid>/scenes/train/scene_00000"},
+        ...
+      ],
       "match_softening": 1, "tone_xfer": 0, "tone_xfer_sat": 0.85, "cam16_prep": true
     }
-Returns {ok, scene, uploaded, timings, log_tail}.
+Returns {ok, results:[{scene, ok, uploaded, timings}], failed, timings}.
 
 Endpoint env: RUNPOD_S3_KEY / RUNPOD_S3_SECRET (required), HAVAH_S3_ENDPOINT, HAVAH_S3_BUCKET.
 """
@@ -130,42 +138,38 @@ def _push_dir(local_dir, prefix):
         return sorted(ex.map(_one, files))
 
 
-def handler(job):
-    t0 = time.time()
-    inp = job.get("input", {}) or {}
-    raws = inp.get("raws") or []
-    if not raws or not inp.get("out_prefix"):
-        return {"ok": False, "error": "raws[] and out_prefix are required"}
+def _pool_size(n_scenes):
+    """Concurrency = cores, bounded by local disk. Peak per in-flight scene is ~730 MB (five
+    full-res 16-bit TIFs, overwritten in place by the 3024 resize); the finished scene is ~116 MB
+    and leaves immediately after upload."""
+    cores = max(1, (os.cpu_count() or 4) * 3 // 4)
+    try:
+        free = shutil.disk_usage(SCRATCH).free
+    except Exception:
+        free = 8 * 1024 ** 3
+    by_disk = max(1, int(free * 0.8 // 1_000_000_000))
+    return max(1, min(n_scenes, cores, by_disk))
 
-    work = os.path.join(SCRATCH, f"job_{job.get('id') or int(time.time()*1000)}")
+
+def _do_scene(spec):
+    """Download → prep on LOCAL disk → upload → clean up. Runs in a forked child."""
+    import backend, prep_scene                                        # inherited via fork
+    from backend import read_exif, compute_ev100
+    scene = spec.get("scene") or "scene_00000"
+    work = os.path.join(SCRATCH, f"s_{os.getpid()}_{scene}")
     timings = {}
     try:
-        _ensure_code()
-        os.environ.setdefault("HAVAH_DNG_WINE", "1")
-        os.environ.setdefault("WINEPREFIX", "/root/.wine")
-        os.environ.setdefault("WINEDEBUG", "-all")
-        os.environ.setdefault(
-            "HAVAH_DNG_CONVERTER",
-            "/root/.wine/drive_c/Program Files/Adobe/Adobe DNG Converter/Adobe DNG Converter.exe")
-        # DNG cache on LOCAL disk too — it is written and re-read during decode.
-        os.environ.setdefault("HAVAH_DNG_CACHE", os.path.join(SCRATCH, "dng_cache"))
-
-        import backend, prep_scene                                    # noqa: E402
-        from backend import read_exif, compute_ev100                  # noqa: E402
-
-        # 1. pull this scene's raws to local disk (parallel)
+        shutil.rmtree(work, ignore_errors=True)
         t = time.time()
         raw_dir = os.path.join(work, "raws")
-        def _pull(r):
-            return _get_file(r["key"], os.path.join(raw_dir, os.path.basename(r["key"])))
-        with ThreadPoolExecutor(max_workers=XFER_THREADS) as ex:
-            got = sum(ex.map(_pull, raws))
+        raws = spec["raws"]
+        with ThreadPoolExecutor(max_workers=min(8, len(raws))) as ex:
+            list(ex.map(lambda r: _get_file(r["key"], os.path.join(raw_dir,
+                        os.path.basename(r["key"]))), raws))
         timings["download"] = round(time.time() - t, 1)
 
-        # 2. register them the way the portal does — save_dataset_scene resolves paths via FILES.
-        #    The portal already ordered `raws` darkest→brightest, so slot assignment is preserved.
         ordered = []
-        for r in raws:
+        for r in raws:                       # portal already ordered these darkest→brightest
             path = os.path.join(raw_dir, os.path.basename(r["key"]))
             fid = os.path.splitext(os.path.basename(r["key"]))[0]
             ex_ = read_exif(path)
@@ -176,31 +180,70 @@ def handler(job):
                 "is_raw": True, "ext": os.path.splitext(path)[1].lower()}
             ordered.append(fid)
 
-        # 3. prep — ON LOCAL DISK (rule 1)
         t = time.time()
         scene_root = os.path.join(work, "prepped")
         prep_scene.prep_one(0, ordered, scene_root,
-                            match_softening=int(inp.get("match_softening", 1)),
-                            tone_xfer=int(inp.get("tone_xfer", 0)),
-                            tone_xfer_sat=float(inp.get("tone_xfer_sat", 0.85)),
-                            cam16_prep=bool(inp.get("cam16_prep", True)))
+                            match_softening=int(spec.get("match_softening", 1)),
+                            tone_xfer=int(spec.get("tone_xfer", 0)),
+                            tone_xfer_sat=float(spec.get("tone_xfer_sat", 0.85)),
+                            cam16_prep=bool(spec.get("cam16_prep", True)))
         timings["prep"] = round(time.time() - t, 1)
 
-        # 4. one bulk upload of the finished scene
-        t = time.time()
         produced = os.path.join(scene_root, "train", "scene_00000")
         if not os.path.isdir(produced):
-            return {"ok": False, "error": "prep produced no scene dir", "timings": timings}
-        uploaded = _push_dir(produced, inp["out_prefix"])
+            return {"scene": scene, "ok": False, "error": "prep produced no scene dir"}
+        t = time.time()
+        uploaded = _push_dir(produced, spec["out_prefix"])
         timings["upload"] = round(time.time() - t, 1)
-        timings["total"] = round(time.time() - t0, 1)
-        _log(f"{inp.get('scene')}: {timings} ({got/1e6:.0f} MB in, {len(uploaded)} files out)")
-        return {"ok": True, "scene": inp.get("scene"), "uploaded": uploaded, "timings": timings}
+        return {"scene": scene, "ok": True, "uploaded": uploaded, "timings": timings}
     except Exception as exc:
-        return {"ok": False, "error": str(exc), "timings": timings,
-                "log_tail": traceback.format_exc()[-3000:]}
+        return {"scene": scene, "ok": False, "error": str(exc),
+                "log_tail": traceback.format_exc()[-1500:]}
     finally:
-        shutil.rmtree(work, ignore_errors=True)     # bound local disk across concurrent jobs
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def handler(job):
+    t0 = time.time()
+    inp = job.get("input", {}) or {}
+    scenes = inp.get("scenes")
+    if not scenes:                                    # single-scene form (back-compat)
+        if inp.get("raws") and inp.get("out_prefix"):
+            scenes = [{k: inp[k] for k in ("scene", "raws", "out_prefix") if k in inp}]
+        else:
+            return {"ok": False, "error": "scenes[] (or raws[]+out_prefix) required"}
+    # per-job flags apply to every scene unless the scene overrides them
+    for sp in scenes:
+        for k in ("match_softening", "tone_xfer", "tone_xfer_sat", "cam16_prep"):
+            if k in inp and k not in sp:
+                sp[k] = inp[k]
+    try:
+        _ensure_code()
+        os.environ.setdefault("HAVAH_DNG_WINE", "1")
+        os.environ.setdefault("WINEPREFIX", "/root/.wine")
+        os.environ.setdefault("WINEDEBUG", "-all")
+        os.environ.setdefault(
+            "HAVAH_DNG_CONVERTER",
+            "/root/.wine/drive_c/Program Files/Adobe/Adobe DNG Converter/Adobe DNG Converter.exe")
+        os.environ.setdefault("HAVAH_DNG_CACHE", os.path.join(SCRATCH, "dng_cache"))
+
+        n = _pool_size(len(scenes))
+        _log(f"{len(scenes)} scene(s) across {n} process(es) on {os.cpu_count()} vCPU")
+        if n == 1:
+            results = [_do_scene(scenes[0])] if len(scenes) == 1 else [_do_scene(s) for s in scenes]
+        else:
+            import multiprocessing as mp
+            with mp.get_context("fork").Pool(processes=n) as pool:
+                results = list(pool.imap_unordered(_do_scene, scenes))
+        failed = [r for r in results if not r.get("ok")]
+        preps = [r["timings"]["prep"] for r in results if r.get("ok") and r.get("timings")]
+        _log(f"done: {len(results)-len(failed)}/{len(results)} ok in {time.time()-t0:.1f}s "
+             f"(median prep {sorted(preps)[len(preps)//2] if preps else '?'}s)")
+        return {"ok": not failed, "results": results, "failed": len(failed),
+                "timings": {"total": round(time.time() - t0, 1), "scenes": len(scenes),
+                            "pool": n}}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "log_tail": traceback.format_exc()[-3000:]}
 
 
 if __name__ == "__main__":

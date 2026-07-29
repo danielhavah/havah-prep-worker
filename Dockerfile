@@ -24,10 +24,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── WineHQ stable (Ubuntu's own Wine is too old for the Adobe converter) ──────────────────────
-RUN mkdir -pm755 /etc/apt/keyrings \
+# dpkg --add-architecture i386 is REQUIRED and easy to miss: winehq-stable depends on 32-bit libs
+# even for a win64 prefix, and without i386 enabled apt cannot resolve them and dies with exit 100.
+# (First build failed exactly here, 2026-07-30.)
+RUN dpkg --add-architecture i386 \
+    && mkdir -pm755 /etc/apt/keyrings \
     && wget -qO /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
     && wget -qNP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
-    && apt-get update && apt-get install -y --install-recommends winehq-stable \
+    && apt-get update \
+    && apt-get install -y --install-recommends winehq-stable \
     && rm -rf /var/lib/apt/lists/* \
     && wine --version
 
