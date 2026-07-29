@@ -1,20 +1,29 @@
 # HAVAH scene-prep worker — generic deps only. NO proprietary HAVAH code here.
+#
+# ⚠️ EVERY VERSION IS PINNED TO MATCH THE PORTAL POD EXACTLY, AND MUST STAY THAT WAY.
+# Measured 2026-07-30: with these left unpinned, the worker produced prepped brackets whose PIXELS
+# differed from the pod's by up to 37% of the frame (max delta 1756/65535) for the same input RAWs.
+# rawpy (libraw demosaic) and lensfunpy (lens-correction database) decide how a NEF becomes linear
+# RGB, so a version bump silently re-renders every client photo and breaks the training-exact
+# environment the weights depend on. opencv/numpy affect the resize and cam16 arithmetic.
+# If you upgrade anything here you MUST re-run the byte-identity check against local prep first
+# (see README) — and upgrade the pod's deploy/requirements_portal.txt in the same commit.
 runpod
-boto3                      # pulls the pipeline + raws from the volume's S3 API (no mount!)
+boto3                              # pulls the pipeline + raws from the volume's S3 API (no mount)
 
-# the prep pipeline's own stack
-numpy<2.3
-opencv-python-headless
-Pillow
-rawpy                      # RAW decode
-exifread                   # EXIF for the FiLM conditioning block
-lensfunpy                  # lens_correct path in save_dataset_scene
-tifffile                   # 16-bit TIF writes
+# ── the prep pipeline's stack — versions mirror the pod's /opt/portal_venv ────────────────────
+numpy==2.2.6
+opencv-python-headless==4.12.0.88
+pillow==11.3.0
+rawpy==0.25.1                      # libraw demosaic — CHANGES PIXELS if bumped
+ExifRead==3.0.0                    # EXIF for the FiLM conditioning block
+lensfunpy==1.17.0                  # lens-correction DB — CHANGES PIXELS if bumped
+tifffile==2026.3.3
 scipy
 
-# backend.py is imported for save_dataset_scene / cam16_aligned_bracket / build_exif_cond_block
-# and drags these in at import time even though prep never serves HTTP or runs a model.
+# backend.py is imported for save_dataset_scene / cam16_aligned_bracket / build_exif_cond_block and
+# drags these in at module scope even though prep never serves HTTP or runs a model.
 fastapi
 python-multipart
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch                      # CPU wheel — backend.py imports it at module scope
+torch==2.13.0+cpu
