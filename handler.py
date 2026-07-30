@@ -118,11 +118,44 @@ def _s3():
     return _s3_client
 
 
+# Transient failures the RunPod S3 gateway returns under concurrency. The nasty one is
+# "failed to fetch user keys: unexpected status 503" delivered as **AccessDenied** — botocore's
+# retry policy treats AccessDenied as a permanent client error and never retries it, so the scene
+# just dies. Measured 2026-07-30: 10 of 30 scenes lost this way with 2 workers uploading at once.
+_RETRYABLE = ("failed to fetch user keys", "503", "SlowDown", "ServiceUnavailable",
+              "InternalError", "RequestTimeout", "BrokenPipe", "Connection reset",
+              "DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+
+
+def _s3_retry(what, fn, *a, **kw):
+    """Call an S3 op, retrying the gateway's transient auth/throttle failures with backoff."""
+    delay = 1.0
+    for attempt in range(6):
+        try:
+            return fn(*a, **kw)
+        except Exception as exc:
+            msg = str(exc)
+            if attempt == 5 or not any(s in msg for s in _RETRYABLE):
+                raise
+            _log(f"{what}: transient S3 error, retry {attempt+1}/5 in {delay:.0f}s ({msg[:90]})")
+            if any(s in msg for s in ("DECRYPTION_FAILED", "Connection reset", "BrokenPipe")):
+                # Socket-level damage — the client's pooled connection is unusable. Auth 503s and
+                # throttles are NOT this: dropping the client for those would make every concurrent
+                # thread rebuild its pool at the moment the gateway is already struggling.
+                global _s3_client
+                _s3_client = None
+            time.sleep(delay)
+            delay = min(delay * 2, 20.0)
+
+
 def _get_file(key, dest):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    body = _s3().get_object(Bucket=S3_BUCKET, Key=key)["Body"]
-    with open(dest, "wb") as f:
-        shutil.copyfileobj(body, f, length=8 * 1024 * 1024)
+
+    def _do():
+        body = _s3().get_object(Bucket=S3_BUCKET, Key=key)["Body"]
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(body, f, length=8 * 1024 * 1024)
+    _s3_retry(f"get {os.path.basename(key)}", _do)
     return os.path.getsize(dest)
 
 
@@ -132,7 +165,7 @@ def _list(prefix):
         kw = {"Bucket": S3_BUCKET, "Prefix": prefix}
         if tok:
             kw["ContinuationToken"] = tok
-        r = _s3().list_objects_v2(**kw)
+        r = _s3_retry("list", lambda: _s3().list_objects_v2(**kw))
         keys += [o["Key"] for o in r.get("Contents", []) if not o["Key"].endswith("/")]
         if not r.get("IsTruncated"):
             return keys
@@ -158,6 +191,18 @@ def _ensure_code():
     _code_ready = True
 
 
+def _scene_xfer_threads():
+    """Transfer threads PER SCENE, so the whole worker stays within a sane total.
+
+    XFER_THREADS is a per-scene number; multiplied by a pool of 24 it becomes 192 simultaneous
+    PutObjects from ONE worker, and two workers doubled that. The RunPod S3 gateway responds by
+    failing key lookups — 10 of 30 scenes lost on 2026-07-30. Cap the worker's total in flight and
+    divide it among the scenes actually running."""
+    total = int(os.environ.get("HAVAH_S3_TOTAL_THREADS", "16"))
+    pool = max(1, int(os.environ.get("_HAVAH_PREP_POOL_ACTUAL", "1")))
+    return max(1, min(XFER_THREADS, -(-total // pool)))
+
+
 def _push_dir(local_dir, prefix):
     """One bulk upload of the finished scene (~116 MB) — the only volume traffic this worker makes."""
     files = [(os.path.join(r, f), os.path.relpath(os.path.join(r, f), local_dir))
@@ -165,11 +210,14 @@ def _push_dir(local_dir, prefix):
 
     def _one(pair):
         path, rel = pair
-        with open(path, "rb") as fh:
-            _s3().upload_fileobj(fh, S3_BUCKET, f"{prefix.strip('/')}/{rel}",
-                                 Config=_transfer_config())
+
+        def _do():
+            with open(path, "rb") as fh:
+                _s3().upload_fileobj(fh, S3_BUCKET, f"{prefix.strip('/')}/{rel}",
+                                     Config=_transfer_config())
+        _s3_retry(f"put {rel}", _do)
         return rel
-    with ThreadPoolExecutor(max_workers=XFER_THREADS) as ex:
+    with ThreadPoolExecutor(max_workers=_scene_xfer_threads()) as ex:
         return sorted(ex.map(_one, files))
 
 
@@ -306,7 +354,7 @@ def _do_scene(spec):
         t = time.time()
         raw_dir = os.path.join(work, "raws")
         raws = spec["raws"]
-        with ThreadPoolExecutor(max_workers=min(8, len(raws))) as ex:
+        with ThreadPoolExecutor(max_workers=max(1, min(_scene_xfer_threads(), len(raws)))) as ex:
             list(ex.map(lambda r: _get_file(r["key"], os.path.join(raw_dir,
                         os.path.basename(r["key"]))), raws))
         timings["download"] = round(time.time() - t, 1)
@@ -384,6 +432,9 @@ def handler(job):
         os.environ.setdefault("HAVAH_DNG_CACHE", os.path.join(SCRATCH, "dng_cache"))
 
         n = _pool_size(len(scenes))
+        # Children read this to size their own transfer fan-out (see _scene_xfer_threads); set it
+        # before the fork so every child inherits the same value.
+        os.environ["_HAVAH_PREP_POOL_ACTUAL"] = str(n)
         # Discard the client the code-fetch just used, so the children never inherit a live socket
         # even before their own reset (belt and braces — this class of bug is silent and partial).
         global _s3_client
