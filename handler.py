@@ -122,9 +122,19 @@ def _s3():
 # "failed to fetch user keys: unexpected status 503" delivered as **AccessDenied** — botocore's
 # retry policy treats AccessDenied as a permanent client error and never retries it, so the scene
 # just dies. Measured 2026-07-30: 10 of 30 scenes lost this way with 2 workers uploading at once.
-_RETRYABLE = ("failed to fetch user keys", "503", "SlowDown", "ServiceUnavailable",
+_RETRYABLE = ("failed to fetch user keys", "SlowDown", "ServiceUnavailable",
               "InternalError", "RequestTimeout", "BrokenPipe", "Connection reset",
               "DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+
+
+def _is_transient(msg):
+    # Any 5xx the gateway reports — "An error occurred (503|524|500|502) when calling ...".
+    # Listing codes individually missed 524 (a proxy timeout) and lost a scene on 2026-07-30;
+    # match the whole class instead. 4xx stays permanent, EXCEPT the AccessDenied above, which is
+    # a 503 from the key service wearing the wrong label.
+    if "An error occurred (5" in msg:
+        return True
+    return any(s in msg for s in _RETRYABLE)
 
 
 def _s3_retry(what, fn, *a, **kw):
@@ -135,7 +145,7 @@ def _s3_retry(what, fn, *a, **kw):
             return fn(*a, **kw)
         except Exception as exc:
             msg = str(exc)
-            if attempt == 5 or not any(s in msg for s in _RETRYABLE):
+            if attempt == 5 or not _is_transient(msg):
                 raise
             _log(f"{what}: transient S3 error, retry {attempt+1}/5 in {delay:.0f}s ({msg[:90]})")
             if any(s in msg for s in ("DECRYPTION_FAILED", "Connection reset", "BrokenPipe")):
@@ -197,10 +207,16 @@ def _scene_xfer_threads():
     XFER_THREADS is a per-scene number; multiplied by a pool of 24 it becomes 192 simultaneous
     PutObjects from ONE worker, and two workers doubled that. The RunPod S3 gateway responds by
     failing key lookups — 10 of 30 scenes lost on 2026-07-30. Cap the worker's total in flight and
-    divide it among the scenes actually running."""
-    total = int(os.environ.get("HAVAH_S3_TOTAL_THREADS", "16"))
+    divide it among the scenes actually running.
+
+    The budget is 48, not 16. Measured the same day: a budget of 16 gave pool-24 scenes ONE upload
+    thread each and the per-scene upload went 16.9s -> 66s, pushing a 30-scene job from 203s to
+    294s. Reliability came from bounding the stampede AND retrying; it did not need this much
+    strangling. Floor of 2 threads keeps a big pool from serialising. Tune with
+    HAVAH_S3_TOTAL_THREADS as an endpoint env var — no image rebuild needed."""
+    total = int(os.environ.get("HAVAH_S3_TOTAL_THREADS", "48"))
     pool = max(1, int(os.environ.get("_HAVAH_PREP_POOL_ACTUAL", "1")))
-    return max(1, min(XFER_THREADS, -(-total // pool)))
+    return max(2, min(XFER_THREADS, -(-total // pool)))
 
 
 def _push_dir(local_dir, prefix):

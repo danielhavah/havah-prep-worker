@@ -17,13 +17,28 @@ S3 API at runtime, same as the GPU worker. Safe for a public repo.
 Prep costs **~141 CPU-seconds per photo** (Adobe ~96, pipeline ~45) and saturates whatever box it
 runs on. One 16-vCPU pod ≈ 400 photos/hour, and concurrent clients simply queue:
 
-| | concurrent scenes | 46-shot property | 10 clients × 46 |
-|---|---|---|---|
-| pod, 16 vCPU (12 at once, 41 s/scene) | 12 | ~2.7 min | ~27 min |
-| 1 serverless worker, 32 vCPU (24 at once, ~30 s/scene) | 24 | ~1 min | ~10 min |
-| 3 serverless workers | 72 | ~30 s | ~3.5 min |
+**Serverless is not faster per property — it is more of it.** Measured head-to-head 2026-07-30,
+the SAME 30 scenes, both from a cold DNG cache:
 
-The pod stays the fallback and is not slow — it just has 16 cores. Serverless wins by adding boxes.
+| | Wall clock, 30 scenes |
+|---|---|
+| pod, 16 vCPU, 12 at once | **199 s** (52 s parallel Adobe pre-warm + 146 s prep) |
+| 1 serverless worker, 32 vCPU, 24 at once | **203 s** (2 waves; +6.6 s download, +16.9 s upload per scene) |
+
+A dead heat. Two things cancel the worker's extra cores: it re-pulls every raw over S3 and pushes
+~116 MB back per scene, and the pod's `ensure_dng_parallel` pre-warm is very efficient (150 raws in
+52 s across 12 converters) where each worker process pays its own Adobe cold start.
+
+So do not switch to serverless expecting a faster single property. Switch for **capacity**:
+
+| | concurrent scenes | 10 clients × 46 shots |
+|---|---|---|
+| pod alone | 12, and every one steals CPU from serving the portal | ~30 min, portal sluggish throughout |
+| 2 workers | 48, pod stays free | ~10 min |
+| 5 workers | 120 | ~4 min |
+
+The pod is not slow, it is *fixed*. Prep is also not currently the bottleneck — the GPU enhance
+stage is — so local prep remains the default until concurrent clients actually demand otherwise.
 
 Per-scene reference, measured 2026-07-30 — the pod is *not* slower per scene, it just has 16 cores:
 
@@ -32,6 +47,21 @@ Per-scene reference, measured 2026-07-30 — the pod is *not* slower per scene, 
 | pod, warm DNG cache (production path — the portal pre-warms) | 41 s |
 | pod, cold DNG cache | 110 s (81 s of it Adobe under Wine) |
 | serverless worker, always cold | 29–36 s |
+
+## The S3 gateway will fail under your own load
+
+RunPod's volume S3 API answers PutObject with `AccessDenied ... failed to fetch user keys:
+unexpected status 503` when hit hard — and **botocore never retries AccessDenied**, so the scene is
+silently lost. Measured 2026-07-30: 10 of 30 scenes died this way with 2 workers running.
+
+We were causing it. `HAVAH_S3_THREADS` is a PER-SCENE number, so a pool of 24 meant 192 concurrent
+PutObjects from one worker. Transfer threads now come from a worker-wide budget
+(`HAVAH_S3_TOTAL_THREADS`, default 16) divided by the actual pool size, and `_s3_retry` retries the
+gateway's transient failures with backoff. Keep both if you touch this code: the cap alone still
+loses scenes on a bad day, and the retry alone just makes the stampede last longer.
+
+The portal also verifies **scene manifests on disk** after remote prep and preps anything missing
+locally, so a gateway outage costs minutes rather than a client's upload.
 
 ## Sizing the endpoint — READ THIS BEFORE CHANGING WORKER COUNT
 
