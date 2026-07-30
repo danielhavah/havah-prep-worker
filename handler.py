@@ -59,6 +59,18 @@ XFER_THREADS = int(os.environ.get("HAVAH_S3_THREADS", "8"))
 SCRATCH = os.environ.get("HAVAH_PREP_SCRATCH", "/scratch")
 CODE_DIR = os.path.join(SCRATCH, "code")
 
+# ── Per-scene resource cost — MEASURED, not guessed (pod, 2026-07-30, 5-raw scene) ───────────────
+#   peak work-dir disk 365 MB · DNG cache 61 MB · raws pulled ~150 MB  →  ~0.6 GB
+#   peak RSS 1.79 GB
+# These two numbers decide how many scenes a worker runs at once, so a wrong guess silently throttles
+# the whole endpoint. The previous code assumed 1 GB/scene of disk and had no RAM bound at all; on a
+# 128-vCPU worker with a small container disk that capped the pool at THREE processes out of 96
+# available (observed in logs-havah-prep-worker.txt) — a 30x throttle nothing reported.
+PER_SCENE_DISK = float(os.environ.get("HAVAH_PREP_SCENE_GB", "0.6")) * 1024 ** 3
+PER_SCENE_RSS = float(os.environ.get("HAVAH_PREP_SCENE_RSS_GB", "2.0")) * 1024 ** 3
+DISK_RESERVE = float(os.environ.get("HAVAH_PREP_DISK_RESERVE_GB", "2.0")) * 1024 ** 3
+RAM_RESERVE = float(os.environ.get("HAVAH_PREP_RAM_RESERVE_GB", "2.0")) * 1024 ** 3
+
 _s3_client = None
 _code_ready = False
 
@@ -68,6 +80,25 @@ def _log(m):
 
 
 # ── S3 (get_object / list_objects_v2 / upload_fileobj only — the gateway 403s head_object) ────
+_xfer_cfg = None
+
+
+def _transfer_config():
+    """upload_fileobj without an explicit config spins up its OWN TransferManager with
+    max_concurrency=10 THREADS PER CALL. We already fan out across files with XFER_THREADS, so the
+    real demand was 8 x 10 = 80 connections against a pool of 16 — botocore then logs
+    "Connection pool is full, discarding connection" and renegotiates TLS for the overflow.
+    Measured 2026-07-30 in logs-havah-prep-worker.txt: 101 such warnings in one job.
+    Files here are ~20 MB, so single-threaded per file is the right shape; parallelism stays at the
+    file level where it costs one connection each."""
+    global _xfer_cfg
+    if _xfer_cfg is None:
+        from boto3.s3.transfer import TransferConfig
+        _xfer_cfg = TransferConfig(use_threads=False, multipart_threshold=64 * 1024 ** 2,
+                                   multipart_chunksize=32 * 1024 ** 2)
+    return _xfer_cfg
+
+
 def _s3():
     global _s3_client
     if _s3_client is None:
@@ -77,10 +108,12 @@ def _s3():
         s = os.environ.get("RUNPOD_S3_SECRET", "").strip()
         if not (k and s):
             raise RuntimeError("RUNPOD_S3_KEY / RUNPOD_S3_SECRET are not set on this endpoint")
+        # Pool must cover every thread that can be in flight at once, with slack — an undersized
+        # pool does not fail, it silently serialises and re-handshakes TLS (see _transfer_config).
         _s3_client = boto3.client("s3", endpoint_url=S3_ENDPOINT, aws_access_key_id=k,
                                   aws_secret_access_key=s, region_name=S3_REGION,
                                   config=Config(signature_version="s3v4",
-                                                max_pool_connections=XFER_THREADS * 2,
+                                                max_pool_connections=max(32, XFER_THREADS * 4),
                                                 retries={"max_attempts": 5, "mode": "standard"}))
     return _s3_client
 
@@ -133,23 +166,125 @@ def _push_dir(local_dir, prefix):
     def _one(pair):
         path, rel = pair
         with open(path, "rb") as fh:
-            _s3().upload_fileobj(fh, S3_BUCKET, f"{prefix.strip('/')}/{rel}")
+            _s3().upload_fileobj(fh, S3_BUCKET, f"{prefix.strip('/')}/{rel}",
+                                 Config=_transfer_config())
         return rel
     with ThreadPoolExecutor(max_workers=XFER_THREADS) as ex:
         return sorted(ex.map(_one, files))
 
 
+def _read_int(path):
+    try:
+        with open(path) as f:
+            v = f.read().strip()
+        return int(v) if v and v != "max" else None
+    except Exception:
+        return None
+
+
+def _cg_field(path, *names):
+    """Sum the named fields out of a cgroup flat-keyed file (memory.stat)."""
+    try:
+        want, total, hit = set(names), 0, False
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in want:
+                    total += int(p[1]); hit = True
+        return total if hit else None
+    except Exception:
+        return None
+
+
+def _cpu_count():
+    """Cores this container may actually run on.
+
+    os.cpu_count() reports the HOST's cores, not the container's share. Measured on the portal pod
+    2026-07-30: os.cpu_count() said 96 while nproc/affinity said 16 — a 6x over-count that would
+    size the pool for a machine we do not have. sched_getaffinity is what nproc uses; a CFS quota
+    (cpu.max / cpu.cfs_quota_us) can bind tighter still."""
+    n = None
+    try:
+        n = len(os.sched_getaffinity(0))
+    except Exception:
+        pass
+    n = n or os.cpu_count() or 4
+    try:                                               # v2: "<quota> <period>" on one line
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            parts = f.read().split()
+        if len(parts) == 2 and parts[0] != "max":
+            n = min(n, max(1, int(parts[0]) // int(parts[1])))
+    except Exception:
+        pass
+    quota = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")               # v1
+    period = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_period_us") or 100000
+    if quota and quota > 0:
+        n = min(n, max(1, quota // period))
+    return max(1, n)
+
+
+def _mem_available():
+    """Bytes of RAM this container may actually use — limit minus the NON-reclaimable part.
+
+    Two traps, both measured on the pod 2026-07-30:
+      * /proc/meminfo reports the HOST (755 GB) while the container's cgroup limit was 32 GB.
+      * cgroup usage counts PAGE CACHE. Here usage was 19.5 GB of a 32 GB limit, but 18.9 GB of it
+        was cache and only 0.4 GB was RSS. Naively using limit-usage gave 11.6 GB "available" and
+        throttled the pool to 4 — cache is reclaimed under pressure and must not be counted."""
+    lim = _read_int("/sys/fs/cgroup/memory.max")                            # v2
+    if lim:
+        used = _cg_field("/sys/fs/cgroup/memory.stat", "anon", "slab_unreclaimable")
+        if used is None:
+            used = _read_int("/sys/fs/cgroup/memory.current") or 0
+        return max(0, lim - used)
+    lim = _read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")          # v1
+    if lim and lim < (1 << 62):                       # v1 writes a huge sentinel when unlimited
+        used = _cg_field("/sys/fs/cgroup/memory/memory.stat", "total_rss")
+        if used is None:
+            used = _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes") or 0
+        return max(0, lim - used)
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 8 * 1024 ** 3
+
+
 def _pool_size(n_scenes):
-    """Concurrency = cores, bounded by local disk. Peak per in-flight scene is ~730 MB (five
-    full-res 16-bit TIFs, overwritten in place by the 3024 resize); the finished scene is ~116 MB
-    and leaves immediately after upload."""
-    cores = max(1, (os.cpu_count() or 4) * 3 // 4)
+    """How many scenes this worker preps at once — cores, bounded by REAL disk and RAM headroom.
+
+    NEVER let this cap silently. Each bound is computed separately and the binding one is logged,
+    because the failure mode is invisible: the job still succeeds, just 30x slower, and the only
+    symptom is a per-scene time that looks fine. Set HAVAH_PREP_POOL to override entirely."""
+    forced = int(os.environ.get("HAVAH_PREP_POOL", "0") or 0)
+    cores_total = _cpu_count()
+    frac = float(os.environ.get("HAVAH_PREP_CORE_FRAC", "0.75"))
+    by_cores = max(1, int(cores_total * frac))
     try:
         free = shutil.disk_usage(SCRATCH).free
     except Exception:
         free = 8 * 1024 ** 3
-    by_disk = max(1, int(free * 0.8 // 1_000_000_000))
-    return max(1, min(n_scenes, cores, by_disk))
+    by_disk = max(1, int(max(0, free - DISK_RESERVE) // PER_SCENE_DISK))
+    ram = _mem_available()
+    by_ram = max(1, int(max(0, ram - RAM_RESERVE) // PER_SCENE_RSS))
+
+    limits = [(by_cores, "cores"), (by_disk, "DISK"), (by_ram, "RAM")]
+    headroom = min(v for v, _ in limits)
+    n = max(1, min(forced if forced > 0 else headroom, n_scenes))
+    bound = ("forced" if forced > 0 else
+             "scenes" if n_scenes < headroom else min(limits)[1])
+    _log(f"pool={n} (bound by {bound}) — "
+         f"cores {cores_total}→{by_cores}, disk {free/1024**3:.0f}GiB→{by_disk}, "
+         f"ram {ram/1024**3:.0f}GiB→{by_ram}, scenes {n_scenes}")
+    if bound in ("DISK", "RAM") and n < by_cores // 2:
+        _log(f"WARNING: {bound} is throttling this worker to {n} of {by_cores} usable cores. "
+             f"Raise the endpoint's container {'disk' if bound == 'DISK' else 'memory'} — "
+             f"each scene needs ~{PER_SCENE_DISK/1024**3:.1f}GiB disk / "
+             f"{PER_SCENE_RSS/1024**3:.1f}GiB RAM.")
+    return n
 
 
 def _do_scene(spec):
@@ -210,6 +345,18 @@ def _do_scene(spec):
                 "log_tail": traceback.format_exc()[-1500:]}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        # Drop this scene's intermediate DNGs too. They live in a job-wide cache dir
+        # (ensure_dng writes <cache>/<raw stem>.dng) and nothing else ever reads them again —
+        # a worker sees each raw exactly once. Left alone they accumulate ~61 MB per scene for the
+        # whole job, which is unbudgeted disk and would make _pool_size's estimate optimistic on a
+        # long batch. Each raw belongs to exactly one scene, so a child only deletes its own.
+        _cache = os.environ.get("HAVAH_DNG_CACHE") or os.path.join(SCRATCH, "dng_cache")
+        for _r in (spec.get("raws") or []):
+            try:
+                os.remove(os.path.join(_cache,
+                                       os.path.splitext(os.path.basename(_r["key"]))[0] + ".dng"))
+            except Exception:
+                pass
 
 
 def handler(job):
@@ -241,7 +388,10 @@ def handler(job):
         # even before their own reset (belt and braces — this class of bug is silent and partial).
         global _s3_client
         _s3_client = None
-        _log(f"{len(scenes)} scene(s) across {n} process(es) on {os.cpu_count()} vCPU")
+        _log(f"{len(scenes)} scene(s) across {n} process(es) on {_cpu_count()} usable vCPU")
+        _waves = -(-len(scenes) // n)
+        if _waves > 1:
+            _log(f"{_waves} waves of {n} — expect ~{_waves} x per-scene time for this job")
         if n == 1:
             results = [_do_scene(scenes[0])] if len(scenes) == 1 else [_do_scene(s) for s in scenes]
         else:
@@ -254,7 +404,7 @@ def handler(job):
              f"(median prep {sorted(preps)[len(preps)//2] if preps else '?'}s)")
         return {"ok": not failed, "results": results, "failed": len(failed),
                 "timings": {"total": round(time.time() - t0, 1), "scenes": len(scenes),
-                            "pool": n}}
+                            "pool": n, "vcpu": _cpu_count(), "waves": _waves}}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "log_tail": traceback.format_exc()[-3000:]}
 
