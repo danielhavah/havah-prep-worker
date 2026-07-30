@@ -153,7 +153,14 @@ def _pool_size(n_scenes):
 
 
 def _do_scene(spec):
-    """Download → prep on LOCAL disk → upload → clean up. Runs in a forked child."""
+    """Download → prep on LOCAL disk → upload → clean up. Runs in a forked child.
+
+    FIRST: drop any inherited S3 client. fork() copies the parent's boto3 client — including its
+    live TLS socket — so several children would write into the same connection and tear each other's
+    stream apart. Measured 2026-07-30: 8 of 46 scenes died with
+    "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC]". Each process must build its own."""
+    global _s3_client
+    _s3_client = None
     import backend, prep_scene                                        # inherited via fork
     from backend import read_exif, compute_ev100
     scene = spec.get("scene") or "scene_00000"
@@ -230,6 +237,10 @@ def handler(job):
         os.environ.setdefault("HAVAH_DNG_CACHE", os.path.join(SCRATCH, "dng_cache"))
 
         n = _pool_size(len(scenes))
+        # Discard the client the code-fetch just used, so the children never inherit a live socket
+        # even before their own reset (belt and braces — this class of bug is silent and partial).
+        global _s3_client
+        _s3_client = None
         _log(f"{len(scenes)} scene(s) across {n} process(es) on {os.cpu_count()} vCPU")
         if n == 1:
             results = [_do_scene(scenes[0])] if len(scenes) == 1 else [_do_scene(s) for s in scenes]
