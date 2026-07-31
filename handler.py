@@ -58,6 +58,7 @@ S3_REGION = os.environ.get("HAVAH_S3_REGION", "EU-RO-1")
 XFER_THREADS = int(os.environ.get("HAVAH_S3_THREADS", "8"))
 SCRATCH = os.environ.get("HAVAH_PREP_SCRATCH", "/scratch")
 CODE_DIR = os.path.join(SCRATCH, "code")
+SHARED_RAWS = os.path.join(SCRATCH, "raws_shared")   # phase-1 downloads land here, symlinked per scene
 
 # ── Per-scene resource cost — MEASURED, not guessed (pod, 2026-07-30, 5-raw scene) ───────────────
 #   peak work-dir disk 365 MB · DNG cache 61 MB · raws pulled ~150 MB  →  ~0.6 GB
@@ -376,9 +377,22 @@ def _do_scene(spec):
         t = time.time()
         raw_dir = os.path.join(work, "raws")
         raws = spec["raws"]
-        with ThreadPoolExecutor(max_workers=max(1, min(_scene_xfer_threads(), len(raws)))) as ex:
-            list(ex.map(lambda r: _get_file(r["key"], os.path.join(raw_dir,
-                        os.path.basename(r["key"]))), raws))
+        # Phase 1 already pulled every raw into the shared dir and ran Adobe over all of them at
+        # full width; skip the per-scene download when the file is there. Falls back to fetching
+        # (single-scene jobs, or a phase-1 failure) so this path still works on its own.
+        os.makedirs(raw_dir, exist_ok=True)
+        _todo = []
+        for r in raws:
+            _base = os.path.basename(r["key"])
+            _shared = os.path.join(SHARED_RAWS, _base)
+            _dest = os.path.join(raw_dir, _base)
+            if os.path.exists(_shared) and os.path.getsize(_shared) > 0:
+                os.symlink(_shared, _dest) if not os.path.exists(_dest) else None
+            else:
+                _todo.append((r["key"], _dest))
+        if _todo:
+            with ThreadPoolExecutor(max_workers=max(1, min(_scene_xfer_threads(), len(_todo)))) as ex:
+                list(ex.map(lambda kv: _get_file(kv[0], kv[1]), _todo))
         timings["download"] = round(time.time() - t, 1)
 
         ordered = []
@@ -457,6 +471,44 @@ def handler(job):
         # Children read this to size their own transfer fan-out (see _scene_xfer_threads); set it
         # before the fork so every child inherits the same value.
         os.environ["_HAVAH_PREP_POOL_ACTUAL"] = str(n)
+
+        # ── PHASE 1: pull every raw, then run Adobe over ALL of them at full width ────────────
+        # Without this, the prep pool is the only source of Adobe concurrency: with 12 scenes the
+        # worker ran 12 converters on ~24 usable cores, and inside each scene the 5 brackets were
+        # converted ONE AFTER ANOTHER — 60 conversions in 5 sequential rounds, half the box idle.
+        # ensure_dng_parallel runs many single-threaded converters at once (the same call the
+        # portal uses to pre-warm LOCAL prep, which is why local prep got fast in July). Doing it
+        # up front turns those 5 rounds into ~2.5 and lets the pool phase run on a warm cache.
+        # NON-DESTRUCTIVE: same converter, same files, same cache dir, same DNGs — only how many
+        # run at once changes. Falls through to the old per-scene path on any failure.
+        t_ph1 = t_dng = 0.0
+        n_raws = 0
+        if len(scenes) > 1:
+            try:
+                os.makedirs(SHARED_RAWS, exist_ok=True)
+                _want = {}
+                for _sp in scenes:
+                    for _r in (_sp.get("raws") or []):
+                        _want[_r["key"]] = os.path.join(SHARED_RAWS, os.path.basename(_r["key"]))
+                _need = [(k, v) for k, v in _want.items()
+                         if not (os.path.exists(v) and os.path.getsize(v) > 0)]
+                _t = time.time()
+                if _need:
+                    with ThreadPoolExecutor(max_workers=max(4, XFER_THREADS * 2)) as _ex:
+                        list(_ex.map(lambda kv: _get_file(kv[0], kv[1]), _need))
+                t_ph1 = time.time() - _t
+                n_raws = len(_want)
+
+                from raw_to_linear16 import ensure_dng_parallel as _edp, DEFAULT_DNG_CACHE as _ddc
+                _adobe = max(1, min(int(_cpu_count() * float(
+                    os.environ.get("HAVAH_DNG_CORE_FRAC", "0.9"))), n_raws))
+                _t = time.time()
+                _edp(list(_want.values()), cache_dir=_ddc, workers=_adobe, batch=4)
+                t_dng = time.time() - _t
+                _log(f"phase1: {n_raws} raw(s) pulled in {t_ph1:.0f}s, converted by {_adobe} "
+                     f"parallel Adobe process(es) in {t_dng:.0f}s")
+            except Exception as _p1:
+                _log(f"phase1 skipped ({_p1}) — scenes will convert their own raws")
         # Discard the client the code-fetch just used, so the children never inherit a live socket
         # even before their own reset (belt and braces — this class of bug is silent and partial).
         global _s3_client
@@ -471,13 +523,16 @@ def handler(job):
             import multiprocessing as mp
             with mp.get_context("fork").Pool(processes=n) as pool:
                 results = list(pool.imap_unordered(_do_scene, scenes))
+        shutil.rmtree(SHARED_RAWS, ignore_errors=True)     # phase-1 raws, ~30 MB each
         failed = [r for r in results if not r.get("ok")]
         preps = [r["timings"]["prep"] for r in results if r.get("ok") and r.get("timings")]
         _log(f"done: {len(results)-len(failed)}/{len(results)} ok in {time.time()-t0:.1f}s "
              f"(median prep {sorted(preps)[len(preps)//2] if preps else '?'}s)")
         return {"ok": not failed, "results": results, "failed": len(failed),
                 "timings": {"total": round(time.time() - t0, 1), "scenes": len(scenes),
-                            "pool": n, "vcpu": _cpu_count(), "waves": _waves}}
+                            "pool": n, "vcpu": _cpu_count(), "waves": _waves,
+                            "phase1_download": round(t_ph1, 1), "phase1_adobe": round(t_dng, 1),
+                            "phase1_raws": n_raws}}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "log_tail": traceback.format_exc()[-3000:]}
 
