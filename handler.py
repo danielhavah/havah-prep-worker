@@ -325,7 +325,13 @@ def _pool_size(n_scenes):
     symptom is a per-scene time that looks fine. Set HAVAH_PREP_POOL to override entirely."""
     forced = int(os.environ.get("HAVAH_PREP_POOL", "0") or 0)
     cores_total = _cpu_count()
-    frac = float(os.environ.get("HAVAH_PREP_CORE_FRAC", "0.75"))
+    # 0.5, not 0.75. Every concurrent scene runs its own Adobe DNG Converter under Wine, which is
+    # far heavier than one core's worth. Measured on a 32-vCPU worker, 2026-07-30:
+    #   pool 15 -> prep median 37.8s, 0.173 scenes/s per worker, 0 failures
+    #   pool 24 -> prep median 91.7s, 0.161 scenes/s per worker, and a DNG CONVERSION FAILURE
+    # Past ~half the cores, per-scene time more than doubles, throughput drops, and Adobe starts
+    # losing conversions outright. More concurrency was strictly worse in every dimension.
+    frac = float(os.environ.get("HAVAH_PREP_CORE_FRAC", "0.5"))
     by_cores = max(1, int(cores_total * frac))
     try:
         free = shutil.disk_usage(SCRATCH).free

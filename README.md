@@ -17,19 +17,28 @@ S3 API at runtime, same as the GPU worker. Safe for a public repo.
 Prep costs **~141 CPU-seconds per photo** (Adobe ~96, pipeline ~45) and saturates whatever box it
 runs on. One 16-vCPU pod ≈ 400 photos/hour, and concurrent clients simply queue:
 
-**Serverless is not faster per property — it is more of it.** Measured head-to-head 2026-07-30,
-the SAME 30 scenes, both from a cold DNG cache:
+Measured head-to-head 2026-07-30, the SAME 30 scenes, both from a cold DNG cache:
 
-| | Wall clock, 30 scenes |
-|---|---|
-| pod, 16 vCPU, 12 at once | **199 s** (52 s parallel Adobe pre-warm + 146 s prep) |
-| 1 serverless worker, 32 vCPU, 24 at once | **203 s** (2 waves; +6.6 s download, +16.9 s upload per scene) |
+| | Wall clock, 30 scenes | Failures |
+|---|---|---|
+| pod, 16 vCPU, 12 at once | 199 s (52 s Adobe pre-warm + 146 s prep) | 0 |
+| 1 worker, pool 24 | 200 s | 1 (DNG conversion) |
+| **2 workers, pool 15** | **105 s** | **0** |
 
-A dead heat. Two things cancel the worker's extra cores: it re-pulls every raw over S3 and pushes
-~116 MB back per scene, and the pod's `ensure_dng_parallel` pre-warm is very efficient (150 raws in
-52 s across 12 converters) where each worker process pays its own Adobe cold start.
+**Concurrency past ~half the cores is strictly worse.** Each concurrent scene runs its own Adobe DNG
+Converter under Wine, which costs far more than one core:
 
-So do not switch to serverless expecting a faster single property. Switch for **capacity**:
+| pool (32-vCPU worker) | prep median | scenes/s per worker | failures |
+|---|---|---|---|
+| 6 | 32.3 s | 0.085 | 0 |
+| **15** | **37.8 s** | **0.173** | **0** |
+| 24 | 91.7 s | 0.161 | 1 |
+
+Hence `HAVAH_PREP_CORE_FRAC` defaults to **0.5** (pool 16 on this worker), not 0.75. At 24 the
+per-scene time more than doubles, throughput *drops*, and Adobe starts losing conversions outright.
+
+Two workers at the right pool size beat the pod **1.9x**. Beyond speed, the bigger win is
+**capacity**:
 
 | | concurrent scenes | 10 clients × 46 shots |
 |---|---|---|

@@ -36,12 +36,27 @@ RUN dpkg --add-architecture i386 \
     && rm -rf /var/lib/apt/lists/* \
     && wine --version
 
-# ── Adobe DNG Converter 13.1 under Wine, INSTALLED AT BUILD TIME ──────────────────────────────
-# 13.1 is deliberate: its lens opcodes were verified bit-identical to the Mac's 18.3, and the
-# weights were trained on that exact correction. Do not bump this without re-verifying parity.
+# ── Adobe DNG Converter 18.4.1 under Wine, INSTALLED AT BUILD TIME ────────────────────────────
+# USE THE SAME VERSION THE MAC USES — that is the one the dataset was built with, so it defines
+# the lens correction the weights were trained on. This previously pinned 13.1 with a comment
+# claiming 13.1 was the reference; that was BACKWARDS (Daniel, 2026-07-31). 13.1 was the drift.
+#
+# 13.1 also predates any camera released after early 2020, so it silently could not read them:
+# a Sony A7 IV (ILCE-7M4) upload died with "DNG conversion failed" on all 31 scenes, after prep,
+# with no useful message. Keep this current or new cameras break the same way.
+#
+# Downloaded from Adobe's own URL at build time, not redistributed. NOTE THE FILENAME PATTERN:
+# current builds are AdobeDNGConverter_x64_<major>_<minor>.exe. The old DNGConverter_<v>.exe form
+# only exists for legacy versions — guessing that pattern for 18.x returns 404 and makes it look
+# like Adobe stopped hosting them. It hasn't.
+# THE SILENT FLAG IS NOT /S. 13.1 was an NSIS installer (/S); 18.4.1 is INNO SETUP, which ignores
+# /S entirely — it exits 0 having installed nothing, so the failure looks like "Wine can't run it"
+# rather than "wrong flag". Cost an hour on 2026-07-31. Inno wants /VERYSILENT.
+# The `test -f` below is what turns a silent no-op into a failed build instead of a broken image.
+ARG DNG_URL=https://download.adobe.com/pub/adobe/dng/win/AdobeDNGConverter_x64_18_4_1.exe
 RUN xvfb-run -a wineboot --init >/dev/null 2>&1 || true \
-    && wget -qO /tmp/dng.exe https://download.adobe.com/pub/adobe/dng/win/DNGConverter_13_1.exe \
-    && xvfb-run -a wine /tmp/dng.exe /S >/dev/null 2>&1 || true \
+    && wget -qO /tmp/dng.exe "$DNG_URL" \
+    && xvfb-run -a wine /tmp/dng.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART >/dev/null 2>&1 || true \
     && sleep 5 && rm -f /tmp/dng.exe \
     && test -f "/root/.wine/drive_c/Program Files/Adobe/Adobe DNG Converter/Adobe DNG Converter.exe" \
     && echo "Adobe DNG Converter installed"
